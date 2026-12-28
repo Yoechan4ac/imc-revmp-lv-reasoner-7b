@@ -14,9 +14,9 @@ tags:
 
 # IMC RevMP + Log-Variance Reasoner (`Yoe1145/imc-revmp-lv-reasoner-7b`)
 
-An \\(O(1)\\)-memory Markovian reasoning framework and model card for **Search-to-Markov Amortization**: compressing non-Markovian search trajectories (MCTS, backtracking DFS, and long-horizon Chain-of-Thought) into a constant-context Markovian policy via **Reverse-Time Markovian Projection (RevMP)** and **Anchored Replay-Buffer Log-Variance (LV) Objectives**.
+An $O(1)$-memory Markovian reasoning framework and model card for **Search-to-Markov Amortization**: compressing non-Markovian search trajectories (MCTS, backtracking DFS, and long-horizon Chain-of-Thought) into a constant-context Markovian policy via **Reverse-Time Markovian Projection (RevMP)** and **Anchored Replay-Buffer Log-Variance (LV) Objectives**.
 
-> **日本語概要**: 本リポジトリは、MCTS・バックトラック探索・長文 Chain-of-Thought（CoT）のような \\(O(T)\\) の非マルコフ探索履歴を、定数コンテキスト長（\\(O(1)\\) メモリ）のマルコフ方策へ圧縮する **Iterative Markovian Compression (IMC)** のコード・理論証明・実験結果・ワークショップ論文ドラフトをまとめたものです。
+> **日本語概要**: 本リポジトリは、MCTS・バックトラック探索・長文 Chain-of-Thought（CoT）のような $O(T)$ の非マルコフ探索履歴を、定数コンテキスト長（ $O(1)$ メモリ）のマルコフ方策へ圧縮する **Iterative Markovian Compression (IMC)** のコード・理論証明・実験結果・ワークショップ論文ドラフトをまとめたものです。
 
 ---
 
@@ -26,7 +26,7 @@ An \\(O(1)\\)-memory Markovian reasoning framework and model card for **Search-t
 | :--- | :--- |
 | **Developer** | `Yoe1145` |
 | **Repository Type** | Reasoning framework, dataset builder, coding Blackboard agent, and workshop paper drafts *(7B model weights / LoRA adapters to be uploaded separately)* |
-| **Core Method** | Reverse-Time Markovian Projection (RevMP) + Anchored Replay-Buffer Log-Variance Objective (\\(\mathcal{L}_{\mathrm{FwdMP}} + \beta \mathcal{L}_{\mathrm{LV}}\\)) |
+| **Core Method** | Reverse-Time Markovian Projection (RevMP) + Anchored Replay-Buffer Log-Variance Objective ( $\mathcal{L}_{\mathrm{FwdMP}} + \beta \mathcal{L}_{\mathrm{LV}}$ ) |
 | **Languages** | English (`en`), Japanese (`ja`) |
 | **License** | Code (`*.py`): **Apache 2.0** / Paper drafts, proofs, figures (`*.tex`, `*.png`, `README.md`): **All Rights Reserved** (No plagiarism; mandatory citation) |
 
@@ -34,20 +34,17 @@ An \\(O(1)\\)-memory Markovian reasoning framework and model card for **Search-t
 
 ## Why This Exists (Problem & Key Idea)
 
-Test-time search algorithms (MCTS, backtracking solvers, long-horizon CoT) improve reasoning accuracy by keeping \\(O(T)\\) non-Markovian histories, causing KV-cache and compute overhead to grow with search depth. **Iterative Markovian Compression (IMC)** amortizes search into a Markovian policy \\(\pi_\theta(a_t \mid x_t, x_0, t)\\) that decides the next step using only the fixed problem \\(x_0\\) and the current state \\(x_t\\):
+Test-time search algorithms (MCTS, backtracking solvers, long-horizon CoT) improve reasoning accuracy by keeping $O(T)$ non-Markovian histories, causing KV-cache and compute overhead to grow with search depth. **Iterative Markovian Compression (IMC)** amortizes search into a Markovian policy $\pi_\theta(a_t \mid x_t, x_0, t)$ that decides the next step using only the fixed problem $x_0$ and the current state $x_t$ :
 
-1. **Problem-Conditioned Markovian Projection (Proposition 1)**: Conditioning on \\(x_0\\) preserves the joint problem–solution coupling \\(\mathbb{P}^{\mathrm{M}}(X_0, X_T) = \mathbb{P}^{\mathrm{search}}(X_0, X_T)\\), whereas unconditional projection mixes paths across problems.
-
+1. **Problem-Conditioned Markovian Projection (Proposition 1)**: Conditioning on $x_0$ preserves the joint problem–solution coupling $\mathbb{P}^{\mathrm{M}}(X_0, X_T) = \mathbb{P}^{\mathrm{search}}(X_0, X_T)$ , whereas unconditional projection mixes paths across problems.
 2. **Reverse-Time Markovian Projection (RevMP)**: Rolls out backward from verified goals with loop erasure to strip dead-end backtracking from solved teacher traces.
-
 3. **Anchored Replay-Buffer Log-Variance Optimization (Propositions 2 & 3)**: Optimizes
 
 $$
 \mathcal{L}_{\mathrm{joint}}(\theta) = \mathcal{L}_{\mathrm{FwdMP}}(\theta) + \beta \, \mathcal{L}_{\mathrm{LV}}^{\mathbb{P}^v_{\mathrm{mix}}}(\theta)
 $$
 
-   over a replay buffer mixing solved/failed teacher logs with on-policy rollouts. This prevents the **2-cycle support-mismatch collapse** of static off-policy LV on self-avoiding search logs while enabling shortcut discovery beyond suboptimal teachers and learning from 0%-success logs.
-
+over a replay buffer mixing solved/failed teacher logs with on-policy rollouts. This prevents the **2-cycle support-mismatch collapse** of static off-policy LV on self-avoiding search logs while enabling shortcut discovery beyond suboptimal teachers and learning from $0\%$ -success logs.
 4. **4-Slot Constant-Context Blackboard**: For natural-language CoT and iterative software debugging, replaces append-only transcripts with a fixed-capacity JSON state (`facts`, `subgoals`, `draft`, `dead_ends`) and 5 atomic edit operations (`DERIVE`, `DECOMPOSE`, `REVISE_DRAFT`/`PATCH_DRAFT`, `PRUNE`, `COMMIT`).
 
 ---
@@ -56,12 +53,12 @@ $$
 
 ### Intended Uses
 - **Research & Benchmarking**: Reproducing Propositions 1–3 and evaluating Markovian search compression on discrete planning tasks, procedural mazes, and theorem-proving search graphs.
-- **Constant-Context LLM Agents**: Running Gemini or OpenAI-compatible models (OpenAI, vLLM, Ollama) as \\(O(1)\\)-context debugging or math reasoners using `blackboard_markov_reasoner.py` and `coding_blackboard_agent.py`.
+- **Constant-Context LLM Agents**: Running Gemini or OpenAI-compatible models (OpenAI, vLLM, Ollama) as $O(1)$-context debugging or math reasoners using `blackboard_markov_reasoner.py` and `coding_blackboard_agent.py`.
 - **Dataset Construction**: Converting rollout traces (`trace.json`) into `rev_mp.jsonl`, `fwd_mp.jsonl`, and `lv_trajectories.jsonl` for SFT / LoRA / off-policy LV training.
 
 ### Out-of-Scope Uses & Limitations
 - **Not a drop-in pretrained 7B checkpoint yet**: This release currently provides the full inference, dataset, coding-agent, and experimental codebase plus workshop paper drafts; 7B LoRA weights are planned for a subsequent upload.
-- **OOD Combinatorial Hardness**: Purely local \\(O(1)\\) Markov policies face a partial-observability ceiling on deep out-of-distribution search problems; in production, pair the Markov policy with a bounded `dead_ends` memory slot or shallow test-time search.
+- **OOD Combinatorial Hardness**: Purely local $O(1)$ Markov policies face a partial-observability ceiling on deep out-of-distribution search problems; in production, pair the Markov policy with a bounded `dead_ends` memory slot or shallow test-time search.
 - **Unattributed Academic Reuse**: Reusing the proofs, formulations, or benchmark results without citation is strictly prohibited (see License section below).
 
 ---
@@ -70,13 +67,13 @@ $$
 
 ### 1. 7×7 Dead-End Maze Compression & Support-Collapse Verification
 
-![7x7 Dead-End Maze Compression](figures/markov_compression_experiment.png)
+
 
 - Static off-policy LV (without replay refresh) collapses to **1.3%** solve rate due to 2-cycle support mismatch (Proposition 2), whereas **RevMP + Replay LV** achieves **100.0%** solve rate, **12.3** mean steps (optimal = 12), and **0.0%** dead-end entry (vs. **89.9%** / **15.9** steps / **44.0%** dead-end entry for Forward BC).
 
 ### 2. Hard Regimes: Suboptimal Detour & Zero-Success Teacher (5-Seed Mean)
 
-![Hard Regimes Comparison](figures/hard_regimes_comparison.png)
+
 
 | Method | Regime 1: Mean Steps (Detour=24, Opt=14) | Regime 1: Shortcut Rate | Regime 2 (0% Teacher): Solve Rate |
 | :--- | :---: | :---: | :---: |
@@ -89,20 +86,20 @@ $$
 
 ### 3. Zero-Shot Neural Generalization to 20 Unseen Procedural Mazes (2-Layer MLP, 3-Seed Mean)
 
-![Anchored LV Beta Ablation](figures/mlp_anchored_lv_ablation.png)
 
-| Method (Identical \\(O(1)\\) 2-Layer MLP) | Train Solve | Unseen Test Solve | Unseen Steps | Opt. Ratio |
+
+| Method (Identical $O(1)$ 2-Layer MLP) | Train Solve | Unseen Test Solve | Unseen Steps | Opt. Ratio |
 | :--- | :---: | :---: | :---: | :---: |
-| Teacher DFS (\\(O(T)\\) memory) | 63.8% | 69.8% | — | — |
+| Teacher DFS ( $O(T)$ memory) | 63.8% | 69.8% | — | — |
 | Forward BC | 74.7% | 70.6% ± 4.3% | 18.2 | 1.49x |
 | Filtered BC (Top 20%) | 71.8% | 73.7% ± 1.0% | **13.5** | **1.09x** |
 | Loop-Erased BC | 78.2% | 74.4% ± 0.8% | 16.1 | 1.31x |
-| RevMP Only (\\(\beta = 0\\)) | 83.3% | 73.5% ± 4.4% | 15.9 | 1.28x |
+| RevMP Only ( $\beta = 0$ ) | 83.3% | 73.5% ± 4.4% | 15.9 | 1.28x |
 | Unanchored LV Only | 79.3% | 73.3% ± 5.4% | 16.5 | 1.36x |
-| **Anchored RevMP + LV (\\(\beta = 0.15\\))** | **87.6%** | **79.8% ± 3.0%** | 15.9 | 1.28x |
+| **Anchored RevMP + LV ( $\beta = 0.15$ )** | **87.6%** | **79.8% ± 3.0%** | 15.9 | 1.28x |
 
 ### 4. Practical Coding Agent Verification
-Running `coding_blackboard_agent.py --backend demo` on a buggy `binary_search` function with an isolated `unittest` subprocess verifier (3.0s timeout) catches an infinite-loop patch at step 2, auto-prunes it into `dead_ends`, applies the clean `lo = mid + 1` patch, and passes all unit tests at step 5 while keeping prompt length strictly bounded between **1,378 and 1,575 characters** (\\(O(1)\\)).
+Running `coding_blackboard_agent.py --backend demo` on a buggy `binary_search` function with an isolated `unittest` subprocess verifier (3.0s timeout) catches an infinite-loop patch at step 2, auto-prunes it into `dead_ends`, applies the clean `lo = mid + 1` patch, and passes all unit tests at step 5 while keeping prompt length strictly bounded between **1,378 and 1,575 characters** ( $O(1)$ ).
 
 ---
 
