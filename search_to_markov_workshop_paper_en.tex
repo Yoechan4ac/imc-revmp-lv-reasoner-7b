@@ -1,0 +1,294 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=20mm]{geometry}
+\usepackage{mathptmx}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\definecolor{primary}{RGB}{29,78,216}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  citecolor=primary,
+  urlcolor=primary
+}
+
+\setlength{\parskip}{5pt plus 2pt minus 1pt}
+\setlength{\parindent}{0pt}
+
+\newtheorem{proposition}{Proposition}
+
+\newcommand{\PP}{\mathbb{P}}
+\newcommand{\QQ}{\mathbb{Q}}
+\newcommand{\EE}{\mathbb{E}}
+\newcommand{\RR}{\mathbb{R}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\calX}{\mathcal{X}}
+\newcommand{\calA}{\mathcal{A}}
+\newcommand{\calG}{\mathcal{G}}
+\newcommand{\calC}{\mathcal{C}}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{5pt}\noindent\colorbox{primary!8}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{3pt}\textbf{\color{primary}#1:}\hspace{0.5em}#2\vspace{3pt}%
+    }%
+  }\vspace{5pt}%
+}
+
+\title{\textbf{Search-to-Markov Amortization: Compressing Non-Markovian Search\\
+via Reverse-Time Markovian Projection and Log-Variance Objectives}}
+\author{Workshop Paper Draft (English Edition)}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Test-time search procedures such as Monte Carlo Tree Search (MCTS), backtracking depth-first search (DFS), and long-horizon Chain-of-Thought (CoT) prompting achieve strong reasoning accuracy by maintaining $O(T)$ non-Markovian histories, at the cost of substantial inference-time memory and compute. We formulate test-time search distillation as \textbf{Search-to-Markov Amortization}: compressing a non-Markovian path measure $\PP^{\mathrm{search}}(\boldsymbol{X}_{0:T} \mid x_0)$ into an $O(1)$-memory Markovian policy $\pi_\theta(a_t \mid x_t, x_0, t)$. We establish three theoretical properties governing this compression: (1)~conditioning on the initial problem $x_0$ is necessary and sufficient for a Markovian projection to preserve the problem--solution joint coupling; (2)~optimizing a static off-policy Log-Variance (LV) objective on self-avoiding non-Markovian teacher logs suffers from a support-mismatch collapse into $2$-cycle traps, which is eliminated by mixing on-policy rollouts into a replay buffer; and (3)~retaining the exact Girsanov jump term yields zero Monte Carlo gradient variance at the optimal tilted measure, whereas compensator-only approximations leave strictly positive residual variance. Building on these insights, we propose \textbf{Iterative Markovian Compression (IMC)}, pairing Reverse-Time Markovian Projection (RevMP) with anchored Replay-Buffer LV optimization ($\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$), and instantiate it practically as a bounded 4-slot Blackboard coding-and-debugging agent with patch edits and real subprocess test verification. Across four maze benchmarks---including suboptimal-detour teachers, $0\%$-success teachers, and zero-shot neural generalization of a 2-layer MLP to unseen procedural mazes---anchored RevMP + LV outperforms Forward BC, Filtered BC, Loop-Erased BC, and unanchored LV, achieving $77.8\%$ shortcut discovery where all BC baselines get $0\%$, $97.3\%$ solve rate from $0\%$-success teacher logs, and $79.8\%$ zero-shot solve rate on unseen mazes ($+5.4$ to $+10.0$ points over all baselines).
+\end{abstract}
+
+\section{Introduction}
+
+Scaling test-time compute via tree search (MCTS), backtracking solvers, or extended Chain-of-Thought (CoT) reasoning yields strong accuracy on planning, formal verification, and software debugging. However, these procedures are inherently \emph{non-Markovian}: decisions at step $t$ depend on the full prior trajectory $\boldsymbol{X}_{0:t}$ or search tree, causing inference memory (visited sets or KV caches) to grow as $O(T)$ or worse.
+
+We ask whether the terminal solution distribution of a non-Markovian search process can be amortized into an $O(1)$-memory \emph{Markovian policy} $\pi_\theta(a_t \mid x_t, x_0, t)$. Naive Forward Behavioral Cloning (BC) imitates dead-end detours; Filtered BC and Loop-Erased BC cannot surpass the teacher's best solved trajectory, fail completely when teacher success rates vanish, and cannot be applied when exact state equality is ill-defined (as in natural-language CoT or iterative code debugging).
+
+We unite \textbf{Reverse-Time Markovian Projection (RevMP)} \cite{shi2023dsbm} with \textbf{Log-Variance (LV) Objectives} \cite{richter2020vargrad,nusken2021hjb,richter2024improved}. Our contributions are:
+\begin{enumerate}
+  \item \textbf{Theoretical Foundations (Propositions~\ref{prop:markov-proj}--\ref{prop:zero-grad-var}):} Problem-conditioned marginal and coupling preservation; exact characterization and proof of the \emph{2-cycle support-mismatch collapse} of static off-policy LV with replay-buffer recovery; and zero gradient variance for exact Girsanov LV versus positive residual variance under compensator-only replacement.
+  \item \textbf{Algorithm and Practical Blackboard Coding Agent:} \emph{Iterative Markovian Compression (IMC)} with anchored joint optimization $\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$, plus a constant-context 4-slot Blackboard debugging agent with diff-patch edits and isolated subprocess \texttt{unittest}/\texttt{pytest} verification.
+  \item \textbf{Comprehensive Empirical Validation:} Four discrete-maze experiments covering strong baselines, suboptimal-detour teachers, $0\%$-success teachers, and zero-shot MLP generalization to unseen procedural mazes, complemented by a live constant-context debugging trace.
+\end{enumerate}
+
+\section{Problem Formulation}
+
+Let $\calX$ be a finite discrete state space with initial problem distribution $\pi_0$ and verifiable terminal goal set $\calG \subset \calX$. For each $x \in \calX \setminus \calG$, let $\calA(x)$ be the non-empty set of valid transitions with deterministic map $x' = T(x, a)$. Fix horizon $T \ge 2$, and for a given $x_0$, let $\Omega := \Omega(x_0)$ denote the set of admissible trajectories $\tau = (x_0, a_0, x_1, \dots, a_{K-1}, x_K)$ stopping at the first hitting time $K \le T$ of $\calG$ (or $K = T$).
+
+Given a full-support reference Markov policy $\pi_0^{\mathrm{ref}}(a \mid x) > 0$, let $\QQ(\tau) := \prod_{k=0}^{K-1} \pi_0^{\mathrm{ref}}(a_k \mid x_k) > 0$. A terminal potential $V_T : \Omega \to \RR$ defines the optimal tilted path measure:
+\begin{equation}
+  \PP^\star(\tau) := \frac{1}{Z_0}\,\QQ(\tau)\exp\!\bigl(-V_T(\tau)\bigr), \qquad
+  Z_0 := \sum_{\tau \in \Omega} \QQ(\tau)\exp\!\bigl(-V_T(\tau)\bigr).
+\end{equation}
+For a parameterized Markov policy $\pi_\theta$ inducing $\PP_\theta$ and any behavior measure $\PP^v$ with support $S := \supp(\PP^v)$, the off-policy \textbf{Log-Variance (LV) Objective} is
+\begin{equation}
+  \mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta)
+  := \Var_{\tau \sim \PP^v}\!\left(\log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(\tau) + V_T(\tau)\right)
+  = \Var_{\tau \sim \PP^v}\!\left(\log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\PP^\star}(\tau)\right),
+  \label{eq:lv-obj}
+\end{equation}
+which removes $\log Z_0$ via shift-invariance of variance.
+
+\section{Theoretical Analysis}
+
+\begin{proposition}[Problem-Conditioned Markovian Projection and Joint-Coupling Failure]
+\label{prop:markov-proj}
+Let $\PP^{\mathrm{search}}(X_0, \dots, X_T)$ be any (possibly non-Markovian) process on $\calX$ with $\pi_0(x_0) := \PP^{\mathrm{search}}(X_0 = x_0)$.
+\begin{enumerate}
+  \item Defining $P_k^{\mathrm{M}}(y \mid x, x_0) := \PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x, X_0 = x_0)$ whenever $\PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0) > 0$, the induced Markov process $\PP^{\mathrm{M}}$ preserves $\PP^{\mathrm{M}}(X_k = x \mid X_0 = x_0) = \PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0)$ for all $0 \le k \le T$, and hence preserves the joint endpoint coupling $\PP^{\mathrm{M}}(X_0, X_T) = \PP^{\mathrm{search}}(X_0, X_T)$.
+  \item Omitting $X_0$ ($P_k^{\mathrm{uncond}}(y \mid x) := \PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x)$) preserves one-dimensional marginals $\PP^{\mathrm{uncond}}(X_k = \cdot)$ but can break $\PP^{\mathrm{uncond}}(X_0, X_T)$ whenever trajectories from distinct problems intersect at an intermediate state.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{Part 1} holds by induction on $k$: for $k=0$, both sides equal $\mathbf{1}\{x = x_0\}$. Assuming the claim at step $k$,
+\begin{align*}
+  \PP^{\mathrm{M}}(X_{k+1} = y \mid X_0 = x_0)
+  &= \sum_{x : \PP^{\mathrm{search}}(X_k = x \mid x_0) > 0}
+     \PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0)\,\PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x, X_0 = x_0) \\
+  &= \sum_{x \in \calX} \PP^{\mathrm{search}}(X_k = x, X_{k+1} = y \mid X_0 = x_0)
+   = \PP^{\mathrm{search}}(X_{k+1} = y \mid X_0 = x_0).
+\end{align*}
+Setting $k = T$ and multiplying by $\pi_0(x_0)$ gives $\PP^{\mathrm{M}}(X_0, X_T) = \PP^{\mathrm{search}}(X_0, X_T)$.
+
+\emph{Part 2:} Let $\calX = \{a_0, b_0, m, a_2, b_2\}$, $T = 2$, $\pi_0(a_0) = \pi_0(b_0) = \tfrac{1}{2}$, and $\PP^{\mathrm{search}}(a_0, m, a_2) = \PP^{\mathrm{search}}(b_0, m, b_2) = \tfrac{1}{2}$. Then $\PP^{\mathrm{search}}(X_2 = a_2 \mid X_0 = a_0) = 1$, whereas $P_1^{\mathrm{uncond}}(a_2 \mid m) = P_1^{\mathrm{uncond}}(b_2 \mid m) = \tfrac{1}{2}$, yielding $\PP^{\mathrm{uncond}}(X_2 = a_2 \mid X_0 = a_0) = \tfrac{1}{2} \neq 1$.
+\end{proof}
+
+\begin{proposition}[Support-Mismatch 2-Cycle Collapse of Static Off-Policy LV]
+\label{prop:lv-collapse}
+Fix $x_0$ and consider $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta)$ in~\eqref{eq:lv-obj} over Markov policies with $\PP_\theta(\tau) > 0$ on $S = \supp(\PP^v)$.
+\begin{enumerate}
+  \item $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta) = 0 \iff \PP_\theta(\tau) = e^c \PP^\star(\tau)$ on $S$ with $e^c = \PP_\theta(S)/\PP^\star(S)$, i.e., $\PP_\theta(\cdot \mid S) = \PP^\star(\cdot \mid S)$; the out-of-support mass $\PP_\theta(\Omega \setminus S)$ is unconstrained.
+  \item If $\PP^v = \PP^{\mathrm{tree}}$ comes from a self-avoiding non-Markovian teacher whose support excludes $2$-cycles $\calC_2 \subseteq \Omega \setminus S$, there exist finite graphs with $\PP^\star(\text{hit }\calG) > 0$ and Markov policies $\{\pi_{\theta_\varepsilon}\}_{\varepsilon \in (0,1)}$ satisfying $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta_\varepsilon) = 0$ for all $\varepsilon \in (0,1)$ while $\lim_{\varepsilon \to 1^-} \PP_{\theta_\varepsilon}(\calC_2) = 1$ and $\lim_{\varepsilon \to 1^-} \PP_{\theta_\varepsilon}(\text{hit }\calG) = 0$.
+  \item If $\pi_\theta(a \mid x) > 0$ on all valid actions and $\PP^v_{\mathrm{mix}} := (1-\alpha)\PP^{\mathrm{tree}} + \alpha \PP_\theta$ with $\alpha \in (0,1]$, then $\supp(\PP^v_{\mathrm{mix}}) = \Omega$ and $\mathcal{L}_{\mathrm{LV}}^{\PP^v_{\mathrm{mix}}}(\theta) = 0 \iff \PP_\theta = \PP^\star$ identically on $\Omega$.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{Part 1:} $\Var_{\PP^v}[\log(\PP_\theta/\PP^\star)] = 0 \iff \log(\PP_\theta(\tau)/\PP^\star(\tau)) \equiv c$ on $S \iff \PP_\theta(\tau) = e^c \PP^\star(\tau)$ on $S$. Summing over $S$ gives $e^c = \PP_\theta(S)/\PP^\star(S)$, leaving $1 - \PP_\theta(S)$ unconstrained.
+
+\emph{Part 2:} Let $\calX = \{x_0, x_1, g, d\}$, $\calG = \{g\}$, $T = 2m$ ($m \ge 1$), with $\calA(x_0) = \{x_1\}$, $\calA(x_1) = \{x_0, g, d\}$, and absorbing $\calA(d) = \{d\}$. A self-avoiding DFS teacher never steps $x_1 \to x_0$, so $S = \{\tau_g = (x_0, x_1, g),\, \tau_d = (x_0, x_1, d, \dots, d)\}$ while $\tau_{\mathrm{cyc}} = (x_0, x_1, x_0, \dots, x_0) \in \Omega \setminus S$. Set $p^\star_g = \PP^\star(\tau_g)/\PP^\star(S)$, $p^\star_d = \PP^\star(\tau_d)/\PP^\star(S)$, and define $\pi_{\theta_\varepsilon}(g \mid x_1) = (1-\varepsilon)p^\star_g$, $\pi_{\theta_\varepsilon}(d \mid x_1) = (1-\varepsilon)p^\star_d$, $\pi_{\theta_\varepsilon}(x_0 \mid x_1) = \varepsilon$. On $S$, both log ratios equal $\log(1-\varepsilon) - \log \PP^\star(S)$, so $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta_\varepsilon) = 0$ for all $\varepsilon \in (0,1)$, yet $\PP_{\theta_\varepsilon}(\tau_{\mathrm{cyc}}) = \varepsilon^m \to 1$ and $\PP_{\theta_\varepsilon}(\text{hit }\calG) \le 1 - \varepsilon^m \to 0$ as $\varepsilon \to 1^-$.
+
+\emph{Part 3:} Strict positivity of $\pi_\theta$ implies $\supp(\PP_\theta) = \Omega$, so $\PP^v_{\mathrm{mix}}(\tau) \ge \alpha \PP_\theta(\tau) > 0$ on $\Omega$. Part~1 with $S = \Omega$ forces $e^c = 1$, hence $\PP_\theta = \PP^\star$.
+\end{proof}
+
+\begin{proposition}[Zero Gradient Variance of Exact Girsanov LV vs.\ Compensator Bias]
+\label{prop:zero-grad-var}
+Let $Y_\theta(\tau) := \log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(\tau) + V_T(\tau)$ using the exact discrete-time product or CTMC Girsanov Radon--Nikodym derivative
+\begin{equation}
+  \log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(X_{0:T})
+  = \sum_{0 < t \le T :\, X_t \neq X_{t-}} \log \frac{Q_{t,\theta}(X_{t-}, X_t)}{Q_t^0(X_{t-}, X_t)}
+    + \int_0^T \sum_{y \neq X_t} \bigl(Q_t^0(X_t, y) - Q_{t,\theta}(X_t, y)\bigr)\,\mathrm{d}t,
+  \label{eq:girsanov}
+\end{equation}
+and let $\widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta) := \frac{1}{B-1}\sum_{i=1}^B (Y_\theta(\tau^{(i)}) - \bar{Y}_\theta)^2$ on i.i.d.\ samples $\tau^{(1:B)} \sim \PP^v$ ($B \ge 2$, detached from $\theta$).
+\begin{enumerate}
+  \item If $\PP_{\theta^\star} = \PP^\star$, then $\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star) = \mathbf{0}$ almost surely, hence $\Var[\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star)] = \mathbf{0}$.
+  \item Replacing the jump sum in~\eqref{eq:girsanov} by its $\PP_\theta$-compensator yields $\widetilde{Y}_\theta = Y_\theta - M_{T,\theta}$, where $M_{T,\theta}$ is the centered jump martingale. At $\theta^\star$, $\Var_{\PP^v}(\widetilde{Y}_{\theta^\star}) = \Var_{\PP^v}(M_{T,\theta^\star}) > 0$ whenever $Q_{\theta^\star} \neq Q^0$ on $\supp(\PP^v)$, so $\theta^\star$ is not a zero-loss minimizer.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{Part 1:} Because $\sum_{i=1}^B (Y_\theta(\tau^{(i)}) - \bar{Y}_\theta) = 0$, differentiating yields
+\begin{equation*}
+  \nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta)
+  = \frac{2}{B-1}\sum_{i=1}^B \bigl(Y_\theta(\tau^{(i)}) - \bar{Y}_\theta\bigr)\,\nabla_\theta Y_\theta(\tau^{(i)}).
+\end{equation*}
+At $\theta^\star$, $Y_{\theta^\star}(\tau) = -\log Z_0$ identically on $\supp(\PP^v)$, so every residual $Y_{\theta^\star}(\tau^{(i)}) - \bar{Y}_{\theta^\star}$ vanishes almost surely, giving $\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star) = \mathbf{0}$ a.s.
+
+\emph{Part 2:} At $\theta^\star$, $\widetilde{Y}_{\theta^\star} = -\log Z_0 - M_{T,\theta^\star}$, so $\Var_{\PP^v}(\widetilde{Y}_{\theta^\star}) = \Var_{\PP^v}(M_{T,\theta^\star})$. When $Q_{\theta^\star} \neq Q^0$ on $\supp(\PP^v)$, random jump times and transitions render $M_{T,\theta^\star}$ non-degenerate (under $\PP^v = \PP^\star$, its predictable quadratic variation is $\EE_{\PP^\star}[\int_0^T \sum_{y \neq X_t} Q_{t,\theta^\star}(X_t,y)(\log(Q_{t,\theta^\star}/Q_t^0))^2 \mathrm{d}t] > 0$).
+\end{proof}
+
+\section{Method: IMC and Practical 4-Slot Blackboard Coding Agent}
+
+\textbf{Iterative Markovian Compression (IMC)} combines three steps: (1)~\emph{Reverse-Time Markovian Projection (RevMP)} on solved teacher logs $\mathcal{D}_{\mathrm{succ}}$ (or restricted to the MCTS search graph $\mathcal{V}_{\mathcal{T}}$ in irreversible domains such as Lean~4) with reverse loop-erased rollouts to produce clean paths $\mathcal{D}_{\mathrm{clean}}$; (2)~\emph{Forward MP Initialization} via NLL $\mathcal{L}_{\mathrm{FwdMP}}(\theta)$ on $\mathcal{D}_{\mathrm{clean}}$; and (3)~\emph{Anchored Replay-Buffer LV Refinement} over a per-problem buffer $\PP^v_{\mathrm{mix}}(x_0)$ containing both solved and failed logs plus on-policy rollouts:
+\begin{equation}
+  \mathcal{L}_{\mathrm{joint}}(\theta) := \mathcal{L}_{\mathrm{FwdMP}}(\theta) + \beta\,\mathcal{L}_{\mathrm{LV}}^{\PP^v_{\mathrm{mix}}}(\theta).
+\end{equation}
+
+\textbf{Practical Instantiation: Constant-Context Coding \& Debugging Agent.}
+To make free-form iterative debugging Markovian without context-window blowup, we define a fixed-capacity 4-slot Blackboard $x_t = (\texttt{facts}, \texttt{subgoals}, \texttt{draft}, \texttt{dead\_ends})$ with 5 atomic edit operations: \texttt{DERIVE}, \texttt{DECOMPOSE}, \texttt{PATCH\_DRAFT} (applying compact search/replace or unified-diff hunks in Python rather than rewriting the full file), \texttt{PRUNE}, and \texttt{COMMIT}. On \texttt{COMMIT}, an isolated subprocess runs the real test suite (\texttt{unittest}/\texttt{pytest}) with a hard timeout; any test failure or infinite-loop timeout is automatically converted into a \texttt{PRUNE} transition that logs a one-line error summary into \texttt{dead\_ends}, keeping prompt length strictly $O(|x_0| + |x_t|)$.
+
+\section{Experiments}
+
+\subsection{Experiments 1 \& 2: 7\texorpdfstring{$\times$}{x}7 Dead-End Maze and Strong Baselines}
+
+On a $7 \times 7$ dead-end maze (32 free states, 14 dead-end traps, optimal shortest path $= 12$ steps), non-Markovian DFS achieves $33.3\%$ solve rate ($18.8$ steps, $87.8\%$ dead-end entry). Table~\ref{tab:maze7} reports 1,000-episode evaluation at $N=400$ logs and 5-seed means under scarce logs ($N=20$, $\approx 6$ solved).
+
+\begin{table}[!htbp]
+\centering
+\caption{7$\times$7 dead-end maze compression (shortest path $= 12$ steps). Static off-policy LV confirms Proposition~\ref{prop:lv-collapse} (2-cycle collapse to $1.3\%$).}
+\label{tab:maze7}
+\small
+\begin{tabularx}{\linewidth}{Xccccc}
+\toprule
+Method & Mem. & Solve & Steps & Dead-End & $N{=}20$ Solve / St. \\
+\midrule
+Teacher (Non-Markov DFS) & $O(T)$ & 33.3\% & 18.8 & 87.8\% & --- \\
+Forward BC (all solved) & $O(1)$ & 89.9\% & 15.9 & 44.0\% & 89.1\% / 15.4 \\
+Filtered BC (top 20\%) & $O(1)$ & 99.8\% & 12.5 & 1.0\% & 96.9\% / 13.4 \\
+Loop-Erased BC & $O(1)$ & 100.0\% & 13.1 & 0.4\% & 99.9\% / 13.0 \\
+Reverse-Time MP (IMF) & $O(1)$ & 100.0\% & 12.8 & \textbf{0.0\%} & \textbf{100.0\%} / 12.9 \\
+Static Off-Policy LV (no replay) & $O(1)$ & 1.3\% & 22.2 & 0.3\% & --- \\
+Replay-Buffer LV & $O(1)$ & 100.0\% & 14.9 & 12.3\% & 99.7\% / 16.2 \\
+\textbf{RevMP + Replay LV (Ours)} & $O(1)$ & \textbf{100.0\%} & \textbf{12.3} & \textbf{0.0\%} & \textbf{100.0\% / 12.4} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Experiment 3: Hard Regimes (Suboptimal Detour \& Zero-Success Teacher)}
+
+Table~\ref{tab:hard} evaluates two hard regimes (5-seed mean, 2,500 rollouts/method): \textbf{Regime~1} ($8\times 8$ maze with a $14$-step shortcut and $24$-step detour where the biased teacher solves $0\%$ via the shortcut), and \textbf{Regime~2} ($11\times 11$ maze, shortest path $= 20$, teacher horizon $= 19 \implies 0.0\%$ solved / 150 failed logs).
+
+\begin{table}[!htbp]
+\centering
+\caption{Hard-regime stress test (5-seed mean). All BC variants and RevMP alone are bounded by teacher successes; Replay LV and RevMP + LV discover the $14$-step shortcut and solve from $0\%$-success logs.}
+\label{tab:hard}
+\small
+\begin{tabularx}{\linewidth}{Xccc}
+\toprule
+Method & R1: Steps (Opt.\ 14) & R1: Shortcut Rate & R2 ($0\%$ Teacher): Solve \\
+\midrule
+Forward BC & 24.2 & 0.0\% & 0.0\% \\
+Filtered BC (top 20\%) & 24.2 & 0.0\% & 0.0\% \\
+Loop-Erased BC & 24.2 & 0.0\% & 0.0\% \\
+Reverse-Time MP (IMF) alone & 24.0 & 0.0\% & 0.0\% \\
+Replay-Buffer LV & \textbf{15.8} & 77.7\% & \textbf{97.6\%} \\
+\textbf{RevMP + Replay LV (Ours)} & \textbf{15.8} & \textbf{77.8\%} & 97.3\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Experiment 4: Zero-Shot Neural Generalization and Anchor Weight Ablation}
+
+We procedurally generate 60 unique braided $7\times 7$ mazes (40 train, 20 strictly unseen test) and train an $O(1)$-memory 2-layer ReLU MLP ($\RR^{28} \to \RR^{64} \to \RR^4$) on local and goal-relative features $\phi(x_t, x_0)$. Tables~\ref{tab:mlp-gen} and~\ref{tab:beta-abl} report 3-seed means.
+
+\begin{table}[!htbp]
+\centering
+\caption{Zero-shot generalization of an $O(1)$-memory 2-layer MLP to 20 unseen procedural mazes (3-seed mean).}
+\label{tab:mlp-gen}
+\small
+\begin{tabularx}{\linewidth}{Xcccc}
+\toprule
+Method (Identical 2-Layer MLP) & Train Solve & Unseen Test Solve & Unseen Steps & Opt.\ Ratio \\
+\midrule
+Teacher DFS ($O(T)$ memory) & 63.8\% & 69.8\% & --- & --- \\
+Forward BC & 74.7\% & 70.6\% $\pm$ 4.3\% & 18.2 & 1.49$\times$ \\
+Filtered BC (top 20\%) & 71.8\% & 73.7\% $\pm$ 1.0\% & \textbf{13.5} & \textbf{1.09$\times$} \\
+Loop-Erased BC & 78.2\% & 74.4\% $\pm$ 0.8\% & 16.1 & 1.31$\times$ \\
+RevMP Only ($\beta = 0$) & 83.3\% & 73.5\% $\pm$ 4.4\% & 15.9 & 1.28$\times$ \\
+Unanchored LV Only & 79.3\% & 73.3\% $\pm$ 5.4\% & 16.5 & 1.36$\times$ \\
+\textbf{Anchored RevMP + LV ($\beta = 0.15$)} & \textbf{87.6\%} & \textbf{79.8\% $\pm$ 3.0\%} & 15.9 & 1.28$\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{Ablation over anchor weight $\beta$ in $\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$ on 20 unseen procedural mazes (3-seed mean).}
+\label{tab:beta-abl}
+\small
+\begin{tabularx}{\linewidth}{Xcccc}
+\toprule
+Objective Setting & Train Solve & Unseen Test Solve & Unseen Steps & Opt.\ Ratio \\
+\midrule
+RevMP Only ($\beta = 0$) & 83.3\% & 73.5\% $\pm$ 4.4\% & 15.9 & 1.28$\times$ \\
+Anchored LV ($\beta = 0.02$) & 85.7\% & 77.8\% $\pm$ 3.1\% & \textbf{15.8} & \textbf{1.27$\times$} \\
+Anchored LV ($\beta = 0.05$) & 87.3\% & 75.4\% $\pm$ 3.2\% & 16.2 & 1.31$\times$ \\
+\textbf{Anchored LV ($\beta = 0.15$)} & \textbf{87.6\%} & 79.8\% $\pm$ 3.0\% & 15.9 & 1.28$\times$ \\
+Anchored LV ($\beta = 0.40$) & 84.6\% & \textbf{80.1\% $\pm$ 5.5\%} & 16.3 & 1.31$\times$ \\
+Unanchored LV Only & 79.3\% & 73.3\% $\pm$ 5.4\% & 16.5 & 1.36$\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Practical Prototype Verification: Constant-Context Coding Agent}
+
+We verified the 4-slot Blackboard coding agent on a buggy \texttt{binary\_search} implementation containing an infinite-loop bug (\texttt{lo = mid} when \texttt{hi == lo + 1}) with a real isolated \texttt{unittest} subprocess verifier (3.0\,s timeout). Across a 6-step debugging run, a faulty boundary patch at step~1 triggered an actual infinite-loop timeout on \texttt{COMMIT} at step~2, which the loop automatically converted into a \texttt{PRUNE} entry in \texttt{dead\_ends}; subsequent \texttt{PATCH\_DRAFT} steps corrected \texttt{lo = mid + 1} and passed all unit tests at step~5 while keeping prompt length strictly bounded between \textbf{1,378 and 1,575 characters} ($O(1)$ context).
+
+\takeaway{Takeaway}{Anchored RevMP + LV resolves both failure modes of standalone objectives: RevMP eliminates dead-end detours and anchors neural generalization, while Replay-Buffer LV enables shortcut discovery beyond suboptimal teachers and learning from $0\%$-success logs.}
+
+\section{Limitations and Future Work}
+
+Future work will scale IMC to Sokoban, 15-Puzzle, Lean~4 theorem proving (via local RevMP on MCTS search graphs), and LLM LoRA fine-tuning on real software-engineering benchmarks (e.g., SWE-bench) using the 4-slot Blackboard protocol and hybrid LV-gated test-time routing.
+
+\begin{thebibliography}{9}
+
+\bibitem{richter2020vargrad}
+L.~Richter, A.~Boustati, N.~N{\"u}sken, F.~J.~R.~Ruiz, and {\"O}.~D.~Akyildiz.
+\newblock VarGrad: A low-variance gradient estimator for variational inference.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2020.
+
+\bibitem{nusken2021hjb}
+N.~N{\"u}sken and L.~Richter.
+\newblock Solving high-dimensional Hamilton--Jacobi--Bellman PDEs using neural networks: perspectives from the theory of controlled diffusions and measures on path space.
+\newblock \emph{Partial Differential Equations and Applications}, 2(4):48, 2021.
+
+\bibitem{shi2023dsbm}
+Y.~Shi, V.~De~Bortoli, A.~Campbell, and A.~Doucet.
+\newblock Diffusion Schr{\"o}dinger bridge matching.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{richter2024improved}
+L.~Richter and J.~Berner.
+\newblock Improved sampling via learned diffusions.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2024.
+
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,292 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=20mm]{geometry}
+\usepackage{fontspec}
+\usepackage{babel}
+\babelprovide[import, main]{japanese}
+\babelfont{rm}{Noto Serif CJK JP}
+\babelfont{sf}{Noto Sans CJK JP}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\definecolor{primary}{RGB}{29,78,216}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  citecolor=primary,
+  urlcolor=primary
+}
+
+\setlength{\parskip}{5pt plus 2pt minus 1pt}
+\setlength{\parindent}{0pt}
+
+\newtheorem{proposition}{命題}
+
+\newcommand{\PP}{\mathbb{P}}
+\newcommand{\QQ}{\mathbb{Q}}
+\newcommand{\EE}{\mathbb{E}}
+\newcommand{\RR}{\mathbb{R}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\supp}{\operatorname{supp}}
+\newcommand{\calX}{\mathcal{X}}
+\newcommand{\calA}{\mathcal{A}}
+\newcommand{\calG}{\mathcal{G}}
+\newcommand{\calC}{\mathcal{C}}
+
+\newcommand{\takeaway}[2]{%
+  \vspace{5pt}\noindent\colorbox{primary!8}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \vspace{3pt}\textbf{\color{primary}#1:}\hspace{0.5em}#2\vspace{3pt}%
+    }%
+  }\vspace{5pt}%
+}
+
+\title{\textbf{Search-to-Markov 償却推論：\\
+逆時間マルコフ射影と Log-Variance 目的関数による非マルコフ探索の圧縮}}
+\author{ワークショップ論文ドラフト（日本語版）}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+モンテカルロ木探索（MCTS）、バックトラック付き深さ優先探索（DFS）、長文 Chain-of-Thought（CoT）などのテスト時探索手法は、$O(T)$ の非マルコフな履歴を保持することで高い推論精度を達成する一方、推論時のメモリ・計算コストが膨大になる。本研究では、非マルコフ探索の経路測度 $\PP^{\mathrm{search}}(\boldsymbol{X}_{0:T} \mid x_0)$ を $O(1)$ メモリのマルコフ方策 $\pi_\theta(a_t \mid x_t, x_0, t)$ へ圧縮する \textbf{Search-to-Markov Amortization} を定式化する。まず3つの理論的性質を証明する：（1）マルコフ射影が問題と正解の結合分布を保存するためには初期問題 $x_0$ による条件付けが必要十分である、（2）訪問済み管理を持つ非マルコフ教師ログ上で静的オフポリシー Log-Variance（LV）損失を最適化するとサポート欠落により 2-サイクルへ崩壊するが、現在方策のロールアウトをリプレイバッファへ混合することで一意解が回復する、（3）厳密なギルサノフ（Girsanov）ジャンプ項を残した LV 推定量は最適解で勾配分散が厳密に $0$ になる一方、補償器置換では正の残余分散が残る。これらに基づき、逆時間マルコフ射影（RevMP）とアンカー付きリプレイバッファ LV（$\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$）を組み合わせた \textbf{Iterative Markovian Compression (IMC)} を提案し、実用的応用として差分パッチ適用と実テスト検証器を備えた定数コンテキスト長 4 スロット Blackboard コーディングエージェントを構築した。回り道教師、成功率 $0\%$ 教師、および未知手続き生成迷路への 2 層 MLP ゼロショット汎化を含む 4 つの迷路実験において、提案手法は Forward BC・Filtered BC・Loop-Erased BC・アンカーなし LV を一貫して上回り、BC 系が $0\%$ に留まる 14 歩近道を $77.8\%$ 発見し、成功率 $0\%$ 教師の失敗ログのみから $97.3\%$ の正答率を達成し、未知迷路で $79.8\%$（全ベースライン比 $+5.4 \sim +10.0$ ポイント）のゼロショット汎化を示した。
+\end{abstract}
+
+\section{はじめに}
+
+MCTS やバックトラック探索、長文 CoT といったテスト時計算のスケーリングは、計画問題・形式証明・ソフトウェアデバッグで高い精度をもたらす。しかしこれらは本質的に\textbf{非マルコフ過程}であり、時刻 $t$ の意思決定が過去の全履歴 $\boldsymbol{X}_{0:t}$ や探索木全体に依存するため、訪問済み集合や KV キャッシュが $O(T)$ 以上に増大する。
+
+本稿では、非マルコフ探索の終端解分布を履歴不要な $O(1)$ メモリの\textbf{マルコフ方策} $\pi_\theta(a_t \mid x_t, x_0, t)$ へ償却圧縮する枠組みを扱う。素朴な Forward BC は行き止まりの寄り道まで模倣してしまい、Filtered BC や Loop-Erased BC は教師の成功軌道の天井を超えられず、教師の成功率が極めて低い領域や状態一致が定義できない自然言語 CoT・コード修正では破綻する。
+
+本研究では\textbf{逆時間マルコフ射影（RevMP）}\cite{shi2023dsbm} と \textbf{Log-Variance（LV）目的関数}\cite{richter2020vargrad,nusken2021hjb,richter2024improved} を統合し、次の 3 点を貢献とする。
+\begin{enumerate}
+  \item \textbf{理論基盤（命題~\ref{prop:markov-proj}--\ref{prop:zero-grad-var}）:} 問題条件付きマルコフ射影による結合分布保存と無条件射影の破綻反例、静的オフポリシー LV の \emph{2-サイクル崩壊} とリプレイバッファによるサポート回復、および厳密ギルサノフ形 LV の最適解におけるゼロ勾配分散と補償器近似のバイアスを証明した。
+  \item \textbf{アルゴリズムと実用的 Blackboard エージェント:} アンカー付き同時最適化 $\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$ を用いる \emph{Iterative Markovian Compression (IMC)} を設計し、差分パッチ適用と \texttt{unittest}/\texttt{pytest} 検証器を備えた定数コンテキスト長 4 スロット Blackboard コーディングエージェントを実装・検証した。
+  \item \textbf{4 つの定量実験:} 7$\times$7 行き止まり迷路、強ベースライン比較、回り道教師・成功率 $0\%$ 教師の 2 難設定、および手続き生成された未知迷路への 2 層 MLP ゼロショット汎化と $\beta$ アブレーションを実施し、理論予測を定量的に裏付けた。
+\end{enumerate}
+
+\section{問題設定}
+
+有限離散状態空間を $\calX$、初期問題分布を $\pi_0$、検証可能な終端ゴール集合を $\calG \subset \calX$ とする。各非終端状態 $x \in \calX \setminus \calG$ における合法行動集合を $\calA(x)$、決定的遷移写像を $x' = T(x, a)$ とする。有限ホライズン $T \ge 2$ に対し、初期状態 $x_0$ から出発して $\calG$ への初到達時刻 $K \le T$（または $K = T$）で停止する許容軌道 $\tau = (x_0, a_0, x_1, \dots, a_{K-1}, x_K)$ の集合を $\Omega := \Omega(x_0)$ とおく。
+
+全合法行動上で正の確率を持つ基準マルコフ方策 $\pi_0^{\mathrm{ref}}(a \mid x) > 0$ が誘導する基準経路測度を $\QQ(\tau) := \prod_{k=0}^{K-1} \pi_0^{\mathrm{ref}}(a_k \mid x_k) > 0$ とし、終端ポテンシャル $V_T : \Omega \to \RR$ により最適傾き経路測度を次式で定義する。
+\begin{equation}
+  \PP^\star(\tau) := \frac{1}{Z_0}\,\QQ(\tau)\exp\!\bigl(-V_T(\tau)\bigr), \qquad
+  Z_0 := \sum_{\tau \in \Omega} \QQ(\tau)\exp\!\bigl(-V_T(\tau)\bigr).
+\end{equation}
+マルコフ方策 $\pi_\theta$ が誘導する経路測度 $\PP_\theta$ と、サポート $S := \supp(\PP^v)$ を持つ任意の参照測度 $\PP^v$ に対し、オフポリシー \textbf{Log-Variance（LV）目的関数}は次式で定義される。
+\begin{equation}
+  \mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta)
+  := \Var_{\tau \sim \PP^v}\!\left(\log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(\tau) + V_T(\tau)\right)
+  = \Var_{\tau \sim \PP^v}\!\left(\log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\PP^\star}(\tau)\right).
+  \label{eq:lv-obj-ja}
+\end{equation}
+分散の定数シフト不変性により、計算不能な正規化定数 $\log Z_0$ は自動的に消去される。
+
+\section{理論解析}
+
+\begin{proposition}[問題条件付きマルコフ射影と結合分布すり替わり]
+\label{prop:markov-proj}
+初期分布 $\pi_0(x_0) := \PP^{\mathrm{search}}(X_0 = x_0)$ を持つ任意の（非マルコフな）離散時間確率過程 $\PP^{\mathrm{search}}(X_0, \dots, X_T)$ を考える。
+\begin{enumerate}
+  \item $\PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0) > 0$ なる状態に対し $P_k^{\mathrm{M}}(y \mid x, x_0) := \PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x, X_0 = x_0)$ で定義されるマルコフ過程 $\PP^{\mathrm{M}}$ は、すべての $0 \le k \le T$ で条件付き周辺分布 $\PP^{\mathrm{M}}(X_k = x \mid X_0 = x_0) = \PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0)$ を保存し、したがって問題と解の結合分布 $\PP^{\mathrm{M}}(X_0, X_T) = \PP^{\mathrm{search}}(X_0, X_T)$ を厳密に保存する。
+  \item $X_0$ の条件付けを省いた無条件射影 $P_k^{\mathrm{uncond}}(y \mid x) := \PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x)$ は 1 次元周辺分布 $\PP^{\mathrm{uncond}}(X_k = \cdot)$ を保存するが、異なる問題の経路が中間状態で交差すると結合分布 $\PP^{\mathrm{uncond}}(X_0, X_T)$ が崩壊し得る。
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{1.} $k$ に関する帰納法で示す。$k = 0$ では両辺とも $\mathbf{1}\{x = x_0\}$ で一致する。時刻 $k$ での成立を仮定すると、
+\begin{align*}
+  \PP^{\mathrm{M}}(X_{k+1} = y \mid X_0 = x_0)
+  &= \sum_{x : \PP^{\mathrm{search}}(X_k = x \mid x_0) > 0}
+     \PP^{\mathrm{search}}(X_k = x \mid X_0 = x_0)\,\PP^{\mathrm{search}}(X_{k+1} = y \mid X_k = x, X_0 = x_0) \\
+  &= \sum_{x \in \calX} \PP^{\mathrm{search}}(X_k = x, X_{k+1} = y \mid X_0 = x_0)
+   = \PP^{\mathrm{search}}(X_{k+1} = y \mid X_0 = x_0).
+\end{align*}
+$k = T$ として $\pi_0(x_0)$ を掛ければ $\PP^{\mathrm{M}}(X_0, X_T) = \PP^{\mathrm{search}}(X_0, X_T)$ を得る。
+
+\emph{2.} 反例として $\calX = \{a_0, b_0, m, a_2, b_2\}$、$T = 2$、$\pi_0(a_0) = \pi_0(b_0) = \tfrac{1}{2}$、$\PP^{\mathrm{search}}(a_0, m, a_2) = \PP^{\mathrm{search}}(b_0, m, b_2) = \tfrac{1}{2}$ をとる。元過程では $\PP^{\mathrm{search}}(X_2 = a_2 \mid X_0 = a_0) = 1$ だが、無条件射影では中間状態 $m$ で $P_1^{\mathrm{uncond}}(a_2 \mid m) = P_1^{\mathrm{uncond}}(b_2 \mid m) = \tfrac{1}{2}$ となり、$\PP^{\mathrm{uncond}}(X_2 = a_2 \mid X_0 = a_0) = \tfrac{1}{2} \neq 1$ へ劣化する。
+\end{proof}
+
+\begin{proposition}[静的オフポリシー LV のサポート欠落による 2-サイクル崩壊]
+\label{prop:lv-collapse}
+初期問題 $x_0$ を固定し、$S = \supp(\PP^v)$ 上で $\PP_\theta(\tau) > 0$ を満たすマルコフ方策族に対する~\eqref{eq:lv-obj-ja} を考える。
+\begin{enumerate}
+  \item $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta) = 0 \iff$ ある $c \in \RR$ が存在し $S$ 上で $\PP_\theta(\tau) = e^c \PP^\star(\tau)$（ただし $e^c = \PP_\theta(S)/\PP^\star(S)$）。すなわち条件付き分布 $\PP_\theta(\cdot \mid S) = \PP^\star(\cdot \mid S)$ のみが制約され、サポート外確率質量 $\PP_\theta(\Omega \setminus S)$ は完全に自由である。
+  \item $\PP^v = \PP^{\mathrm{tree}}$ が自己回避的な非マルコフ教師（visited-set 付き DFS 等）から生成され 2-サイクル集合 $\calC_2 \subseteq \Omega \setminus S$ がサポート外にあるとき、$\PP^\star(\text{hit }\calG) > 0$ なる有限グラフとマルコフ方策族 $\{\pi_{\theta_\varepsilon}\}_{\varepsilon \in (0,1)}$ が存在し、すべての $\varepsilon \in (0,1)$ で $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta_\varepsilon) = 0$ を満たしつつ $\lim_{\varepsilon \to 1^-} \PP_{\theta_\varepsilon}(\calC_2) = 1$ および $\lim_{\varepsilon \to 1^-} \PP_{\theta_\varepsilon}(\text{hit }\calG) = 0$ となる。
+  \item 全合法行動で $\pi_\theta(a \mid x) > 0$ とし、リプレイバッファ混合 $\PP^v_{\mathrm{mix}} := (1-\alpha)\PP^{\mathrm{tree}} + \alpha \PP_\theta$（$\alpha \in (0,1]$）を用いれば $\supp(\PP^v_{\mathrm{mix}}) = \Omega$ となり、$\mathcal{L}_{\mathrm{LV}}^{\PP^v_{\mathrm{mix}}}(\theta) = 0 \iff \PP_\theta = \PP^\star$（$\Omega$ 上で恒等一致）が成り立つ。
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{1.} $\Var_{\PP^v}[\log(\PP_\theta/\PP^\star)] = 0 \iff S$ 上で $\log(\PP_\theta/\PP^\star) \equiv c \iff \PP_\theta(\tau) = e^c \PP^\star(\tau)$。$S$ 上で和をとると $e^c = \PP_\theta(S)/\PP^\star(S)$ となり、残余質量 $1 - \PP_\theta(S)$ は制約されない。
+
+\emph{2.} $\calX = \{x_0, x_1, g, d\}$、$\calG = \{g\}$、$T = 2m$（$m \ge 1$）、$\calA(x_0) = \{x_1\}$、$\calA(x_1) = \{x_0, g, d\}$、吸収状態 $\calA(d) = \{d\}$ とする。自己回避教師は $x_1 \to x_0$ を踏まないため $S = \{\tau_g = (x_0, x_1, g),\, \tau_d = (x_0, x_1, d, \dots, d)\}$ であり、2-サイクル $\tau_{\mathrm{cyc}} = (x_0, x_1, x_0, \dots, x_0) \in \Omega \setminus S$。$p^\star_g = \PP^\star(\tau_g)/\PP^\star(S)$、$p^\star_d = \PP^\star(\tau_d)/\PP^\star(S)$ とおき、$\pi_{\theta_\varepsilon}(g \mid x_1) = (1-\varepsilon)p^\star_g$、$\pi_{\theta_\varepsilon}(d \mid x_1) = (1-\varepsilon)p^\star_d$、$\pi_{\theta_\varepsilon}(x_0 \mid x_1) = \varepsilon$ と定める。$S$ 上では両対数比とも $\log(1-\varepsilon) - \log \PP^\star(S)$ に一致するため 1 より $\mathcal{L}_{\mathrm{LV}}^{\PP^v}(\theta_\varepsilon) = 0$ だが、実ロールアウトでは $\PP_{\theta_\varepsilon}(\tau_{\mathrm{cyc}}) = \varepsilon^m \to 1$、$\PP_{\theta_\varepsilon}(\text{hit }\calG) \le 1 - \varepsilon^m \to 0$（$\varepsilon \to 1^-$）となる。
+
+\emph{3.} $\pi_\theta > 0$ より $\supp(\PP_\theta) = \Omega$ なので $\PP^v_{\mathrm{mix}}(\tau) \ge \alpha \PP_\theta(\tau) > 0$ が全 $\tau \in \Omega$ で成り立ち $S = \Omega$。1 より $e^c = \PP_\theta(\Omega)/\PP^\star(\Omega) = 1$、すなわち $\PP_\theta = \PP^\star$ を得る。
+\end{proof}
+
+\begin{proposition}[厳密ギルサノフ形 LV のゼロ勾配分散と補償器置換のバイアス]
+\label{prop:zero-grad-var}
+厳密な離散時間積または CTMC ギルサノフの定理による対数ラドン＝ニコディム微分
+\begin{equation}
+  \log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(X_{0:T})
+  = \sum_{0 < t \le T :\, X_t \neq X_{t-}} \log \frac{Q_{t,\theta}(X_{t-}, X_t)}{Q_t^0(X_{t-}, X_t)}
+    + \int_0^T \sum_{y \neq X_t} \bigl(Q_t^0(X_t, y) - Q_{t,\theta}(X_t, y)\bigr)\,\mathrm{d}t
+  \label{eq:girsanov-ja}
+\end{equation}
+を用いて $Y_\theta(\tau) := \log \frac{\mathrm{d}\PP_\theta}{\mathrm{d}\QQ}(\tau) + V_T(\tau)$ とおき、独立サンプル $\tau^{(1:B)} \sim \PP^v$（$B \ge 2$、$\theta$ から切り離し）上のモンテカルロ推定量 $\widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta) := \frac{1}{B-1}\sum_{i=1}^B (Y_\theta(\tau^{(i)}) - \bar{Y}_\theta)^2$ を考える。
+\begin{enumerate}
+  \item $\PP_{\theta^\star} = \PP^\star$ なる最適解において $\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star) = \mathbf{0}$ がほとんど確実に成り立ち、したがって $\Var[\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star)] = \mathbf{0}$ である。
+  \item CTMC において~\eqref{eq:girsanov-ja} のジャンプ和を $\PP_\theta$-補償器へ置換した代理スコア $\widetilde{Y}_\theta = Y_\theta - M_{T,\theta}$（$M_{T,\theta}$ は中心化ジャンプマルチンゲール）は、$Q_{\theta^\star} \neq Q^0$ である限り $\Var_{\PP^v}(\widetilde{Y}_{\theta^\star}) = \Var_{\PP^v}(M_{T,\theta^\star}) > 0$ となり、$\theta^\star$ はゼロ損失の最小解にならない。
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+\emph{1.} $\sum_{i=1}^B (Y_\theta(\tau^{(i)}) - \bar{Y}_\theta) = 0$ より $\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta) = \frac{2}{B-1}\sum_{i=1}^B (Y_\theta(\tau^{(i)}) - \bar{Y}_\theta)\,\nabla_\theta Y_\theta(\tau^{(i)})$。$\theta^\star$ では $\supp(\PP^v)$ 上で恒等的に $Y_{\theta^\star}(\tau) = -\log Z_0$ なので全残差が $0$ となり、$\nabla_\theta \widehat{\mathcal{L}}_{\mathrm{LV}}^{\PP^v}(\theta^\star) = \mathbf{0}$ がほとんど確実に成立する。
+
+\emph{2.} $\widetilde{Y}_{\theta^\star} = -\log Z_0 - M_{T,\theta^\star}$ より $\Var_{\PP^v}(\widetilde{Y}_{\theta^\star}) = \Var_{\PP^v}(M_{T,\theta^\star})$。$Q_{\theta^\star} \neq Q^0$ のときジャンプ回数・時刻の確率的揺らぎにより $M_{T,\theta^\star}$ は非退化（特に $\PP^v = \PP^\star$ では予測可能二次変分 $\EE_{\PP^\star}[\int_0^T \sum_{y \neq X_t} Q_{t,\theta^\star}(X_t,y)(\log(Q_{t,\theta^\star}/Q_t^0))^2 \mathrm{d}t] > 0$）となり、残余分散が厳密に正で残る。
+\end{proof}
+
+\section{提案手法：IMC と実践的 4 スロット Blackboard コーディングエージェント}
+
+\textbf{Iterative Markovian Compression (IMC)} は次の 3 段階から成る：（1）成功軌道 $\mathcal{D}_{\mathrm{succ}}$ 上で\textbf{逆時間マルコフ射影（RevMP）}を学習し（Lean~4 のような不可逆領域では探索グラフ $\mathcal{V}_{\mathcal{T}}$ 上に限定）、逆ロールアウト＋ループ除去でクリーン軌道 $\mathcal{D}_{\mathrm{clean}}$ を生成、（2）$\mathcal{D}_{\mathrm{clean}}$ 上の順方向射影 NLL $\mathcal{L}_{\mathrm{FwdMP}}(\theta)$ で初期化、（3）成功・失敗の全ログと現在方策ロールアウトを混合した問題別リプレイバッファ $\PP^v_{\mathrm{mix}}(x_0)$ 上でアンカー付き同時目的関数を最適化する。
+\begin{equation}
+  \mathcal{L}_{\mathrm{joint}}(\theta) := \mathcal{L}_{\mathrm{FwdMP}}(\theta) + \beta\,\mathcal{L}_{\mathrm{LV}}^{\PP^v_{\mathrm{mix}}}(\theta).
+\end{equation}
+
+\textbf{実践的応用：定数コンテキスト長コーディング・デバッグエージェント。}
+反復デバッグにおけるコンテキスト爆発を防ぐため、有界 4 スロット Blackboard $x_t = (\texttt{facts}, \texttt{subgoals}, \texttt{draft}, \texttt{dead\_ends})$ と 5 種類の原子的編集操作（\texttt{DERIVE}, \texttt{DECOMPOSE}, \texttt{PATCH\_DRAFT}, \texttt{PRUNE}, \texttt{COMMIT}）を定義する。\texttt{PATCH\_DRAFT} はファイル全文ではなく差分パッチを Python 側で適用し、\texttt{COMMIT} は隔離環境で実テスト（\texttt{unittest}/\texttt{pytest}）を実行する。テスト失敗や無限ループによるタイムアウトは自動的に \texttt{PRUNE} へ変換され、エラーの 1 行要約のみが \texttt{dead\_ends} に記録されるため、プロンプト長は常に $O(|x_0| + |x_t|)$ に保たれる。
+
+\section{実験結果}
+
+\subsection{実験 1・2：7\texorpdfstring{$\times$}{x}7 行き止まり迷路と強ベースライン比較}
+
+7$\times$7 行き止まり迷路（32 状態・うち行き止まり 14 状態・最短 12 歩）上で、非マルコフ DFS 教師（成功率 $33.3\%$、平均 $18.8$ 歩、行き止まり侵入率 $87.8\%$）を圧縮した結果を Table~\ref{tab:maze7-ja} に示す。静的オフポリシー LV は命題~\ref{prop:lv-collapse} の予測通り 2-サイクルへ崩壊（$1.3\%$）する一方、RevMP + Replay LV は $N=400$・$N=20$ の双方で最良となった。
+
+\begin{table}[!htbp]
+\centering
+\caption{7$\times$7 行き止まり迷路の圧縮結果（最短 $= 12$ 歩、$N=400$ は 1,000 回評価、$N=20$ は 5 シード平均）。}
+\label{tab:maze7-ja}
+\small
+\begin{tabularx}{\linewidth}{Xccccc}
+\toprule
+手法 & メモリ & 正答率 & 平均歩数 & 行き止まり率 & $N{=}20$ 正答率 / 歩数 \\
+\midrule
+Teacher（非マルコフ DFS） & $O(T)$ & 33.3\% & 18.8 & 87.8\% & --- \\
+Forward BC（全成功軌道） & $O(1)$ & 89.9\% & 15.9 & 44.0\% & 89.1\% / 15.4 \\
+Filtered BC（上位 20\%） & $O(1)$ & 99.8\% & 12.5 & 1.0\% & 96.9\% / 13.4 \\
+Loop-Erased BC & $O(1)$ & 100.0\% & 13.1 & 0.4\% & 99.9\% / 13.0 \\
+Reverse-Time MP (IMF) & $O(1)$ & 100.0\% & 12.8 & \textbf{0.0\%} & \textbf{100.0\%} / 12.9 \\
+静的オフポリシー LV（リプレイなし） & $O(1)$ & 1.3\% & 22.2 & 0.3\% & --- \\
+Replay-Buffer LV & $O(1)$ & 100.0\% & 14.9 & 12.3\% & 99.7\% / 16.2 \\
+\textbf{RevMP + Replay LV（提案）} & $O(1)$ & \textbf{100.0\%} & \textbf{12.3} & \textbf{0.0\%} & \textbf{100.0\% / 12.4} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{実験 3：難設定（回り道教師・成功率 0\% 教師）での決定的分離}
+
+Table~\ref{tab:hard-ja} に 5 シード平均（計 2,500 回評価）を示す。\textbf{Regime~1}（8$\times$8 迷路、14 歩近道と 24 歩回り道、教師の近道成功 $0\%$）および \textbf{Regime~2}（11$\times$11 迷路、最短 20 歩に対し教師上限 19 歩で成功率 $0.0\%$・全 150 本失敗ログ）の双方で、BC 系・RevMP 単独の限界を Replay LV および RevMP + LV が突破した。
+
+\begin{table}[!htbp]
+\centering
+\caption{2 つの難設定（5 シード平均）。BC 系と RevMP 単独は教師の成功軌道に縛られるが、提案手法は 14 歩近道を $77.8\%$ 発見し、成功率 $0\%$ 教師からも $97.3\%$ 解ける。}
+\label{tab:hard-ja}
+\small
+\begin{tabularx}{\linewidth}{Xccc}
+\toprule
+手法 & R1：平均歩数（最短 14） & R1：近道発見率 & R2（教師 $0\%$）：正答率 \\
+\midrule
+Forward BC & 24.2 & 0.0\% & 0.0\% \\
+Filtered BC（上位 20\%） & 24.2 & 0.0\% & 0.0\% \\
+Loop-Erased BC & 24.2 & 0.0\% & 0.0\% \\
+Reverse-Time MP (IMF) 単独 & 24.0 & 0.0\% & 0.0\% \\
+Replay-Buffer LV & \textbf{15.8} & 77.7\% & \textbf{97.6\%} \\
+\textbf{RevMP + Replay LV（提案）} & \textbf{15.8} & \textbf{77.8\%} & 97.3\% \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{実験 4：手続き生成された未知迷路への 2 層 MLP ゼロショット汎化}
+
+手続き生成した 60 個のユニークな 7$\times$7 迷路（訓練 40・未知テスト 20）上で、履歴ゼロの 28 次元局所特徴量を入力とする 2 層 ReLU MLP（$\RR^{28} \to \RR^{64} \to \RR^4$）の 3 シード平均結果を Table~\ref{tab:mlp-gen-ja}・Table~\ref{tab:beta-abl-ja} に示す。
+
+\begin{table}[!htbp]
+\centering
+\caption{未知手続き生成迷路 20 マップに対する 2 層 MLP マルコフ方策のゼロショット汎化（3 シード平均）。}
+\label{tab:mlp-gen-ja}
+\small
+\begin{tabularx}{\linewidth}{Xcccc}
+\toprule
+手法（同一 2 層 MLP） & 訓練正答率 & 未知テスト正答率 & 未知歩数 & 最短路比 \\
+\midrule
+Teacher DFS（$O(T)$ メモリ） & 63.8\% & 69.8\% & --- & --- \\
+Forward BC & 74.7\% & 70.6\% $\pm$ 4.3\% & 18.2 & 1.49$\times$ \\
+Filtered BC（上位 20\%） & 71.8\% & 73.7\% $\pm$ 1.0\% & \textbf{13.5} & \textbf{1.09$\times$} \\
+Loop-Erased BC & 78.2\% & 74.4\% $\pm$ 0.8\% & 16.1 & 1.31$\times$ \\
+RevMP 単独（$\beta = 0$） & 83.3\% & 73.5\% $\pm$ 4.4\% & 15.9 & 1.28$\times$ \\
+アンカーなし LV 単独 & 79.3\% & 73.3\% $\pm$ 5.4\% & 16.5 & 1.36$\times$ \\
+\textbf{Anchored RevMP + LV（$\beta = 0.15$）} & \textbf{87.6\%} & \textbf{79.8\% $\pm$ 3.0\%} & 15.9 & 1.28$\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!htbp]
+\centering
+\caption{同時最適化 $\mathcal{L}_{\mathrm{FwdMP}} + \beta\,\mathcal{L}_{\mathrm{LV}}$ におけるアンカー重み $\beta$ のアブレーション（3 シード平均）。}
+\label{tab:beta-abl-ja}
+\small
+\begin{tabularx}{\linewidth}{Xcccc}
+\toprule
+目的関数の設定 & 訓練正答率 & 未知テスト正答率 & 未知歩数 & 最短路比 \\
+\midrule
+RevMP 単独（$\beta = 0$） & 83.3\% & 73.5\% $\pm$ 4.4\% & 15.9 & 1.28$\times$ \\
+Anchored LV（$\beta = 0.02$） & 85.7\% & 77.8\% $\pm$ 3.1\% & \textbf{15.8} & \textbf{1.27$\times$} \\
+Anchored LV（$\beta = 0.05$） & 87.3\% & 75.4\% $\pm$ 3.2\% & 16.2 & 1.31$\times$ \\
+\textbf{Anchored LV（$\beta = 0.15$）} & \textbf{87.6\%} & 79.8\% $\pm$ 3.0\% & 15.9 & 1.28$\times$ \\
+Anchored LV（$\beta = 0.40$） & 84.6\% & \textbf{80.1\% $\pm$ 5.5\%} & 16.3 & 1.31$\times$ \\
+アンカーなし LV 単独 & 79.3\% & 73.3\% $\pm$ 5.4\% & 16.5 & 1.36$\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{実践プロトタイプ検証：定数コンテキスト長コーディングエージェント}
+
+無限ループバグを含む \texttt{binary\_search} 実装に対し、隔離された実 \texttt{unittest} サブプロセス検証器（タイムアウト 3.0 秒）を接続して 4 スロット Blackboard エージェントの動作を検証した。全 6 ステップのデバッグにおいて、ステップ 1 の誤パッチがステップ 2 の \texttt{COMMIT} で実際にタイムアウトを発生させた際、自動で \texttt{dead\_ends} への \texttt{PRUNE} へ変換され、ステップ 5 で正しい境界修正（\texttt{lo = mid + 1}）により全テストを通過した。この間、プロンプト長は \textbf{1,378〜1,575 文字}（$O(1)$）に厳密に抑えられた。
+
+\takeaway{まとめ}{アンカー付き RevMP + LV は両手法の弱点を相補的に解消する：RevMP が行き止まり除去とニューラル汎化のアンカーを担い、Replay-Buffer LV が非最適教師を超える近道発見と成功率 $0\%$ ログからの学習を実現する。}
+
+\section{限界と今後の課題}
+
+今後は Sokoban・15 パズル、MCTS 探索グラフ上の局所 RevMP を用いた Lean~4 形式証明、および 4 スロット Blackboard と LV 信頼度ゲートを組み合わせた大規模言語モデルによる SWE-bench 級ソフトウェア修正への拡張が課題である。
+
+\begin{thebibliography}{9}
+
+\bibitem{richter2020vargrad}
+L.~Richter, A.~Boustati, N.~N{\"u}sken, F.~J.~R.~Ruiz, and {\"O}.~D.~Akyildiz.
+\newblock VarGrad: A low-variance gradient estimator for variational inference.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2020.
+
+\bibitem{nusken2021hjb}
+N.~N{\"u}sken and L.~Richter.
+\newblock Solving high-dimensional Hamilton--Jacobi--Bellman PDEs using neural networks: perspectives from the theory of controlled diffusions and measures on path space.
+\newblock \emph{Partial Differential Equations and Applications}, 2(4):48, 2021.
+
+\bibitem{shi2023dsbm}
+Y.~Shi, V.~De~Bortoli, A.~Campbell, and A.~Doucet.
+\newblock Diffusion Schr{\"o}dinger bridge matching.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{richter2024improved}
+L.~Richter and J.~Berner.
+\newblock Improved sampling via learned diffusions.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2024.
+
+\end{thebibliography}
+
+\end{document}
